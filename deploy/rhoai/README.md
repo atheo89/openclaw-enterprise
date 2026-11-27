@@ -50,6 +50,7 @@ oc whoami --show-server
 | `manifests/widgets/`      | Dashboard widget preview Route and certificate.                                                                |
 | `manifests/agents/`       | Agent deployment procedure.                                                                                    |
 | `manifests/presets/`      | Installation-wide team Agent Presets and their API, worker, and Job mount patches.                             |
+| `config.dev.json`         | Development install profile. `apiServer` selects the OpenShift API, or stays empty to use kubeconfig.          |
 | `scripts/`                | Build, prepare, resolve, validate, and team-login helpers; see [SCRIPTS.md](SCRIPTS.md).                       |
 | `tests/`                  | Offline tests for the scripts.                                                                                 |
 
@@ -58,9 +59,56 @@ The Kustomize stages are documented in
 and Keycloak procedure is in
 [manifests/dashboard/README.md](manifests/dashboard/README.md).
 
+## Install with one script
+
+`scripts/install` reads a profile file, runs the deployment below, and applies
+the private-routing steps that a dedicated Agent requires. The development
+profile is [`config.dev.json`](config.dev.json). Copy it before you add a
+cluster URL, so the checkout copy stays empty:
+
+```bash
+cp deploy/rhoai/config.dev.json "$OCC_INPUT_DIRECTORY/config.dev.json"
+```
+
+`apiServer` is the OpenShift API URL that `oc whoami --show-server` prints,
+including its port. Leave `apiServer` empty and the script reads that URL from
+the current kubeconfig. When `apiServer` is set, preflight stops if it differs
+from the kubeconfig server.
+
+```bash
+export CONTROL_NODE='<ready amd64 control node>'
+export AGENT_NODE='<different ready amd64 agent node>'
+export OCE_SANDBOX_IMAGE='<registry>/<repository>@sha256:<digest>'
+deploy/rhoai/scripts/install --config "$OCC_INPUT_DIRECTORY/config.dev.json" --preflight
+```
+
+`--config` selects the profile file. `config.rhoai.json` and `config.odh.json`
+use that same flag when those profiles exist. Today the file must set
+`"profile": "dev"`.
+
+`--preflight` does not change the cluster. It rejects Helm 4, a missing
+`gp3-csi` storage class, fewer than two ready amd64 nodes, and the published
+OpenShell sandbox digests that panic on the node kernel. Build
+`OCE_SANDBOX_IMAGE` from OpenShell commit
+`c2775b8df05619cdd57cb354ea8cd829ec79ee40` with the rustix `use-libc-auxv`
+feature. When the published controller and runtime pins differ, the install
+builds both images from this checkout.
+
+```bash
+deploy/rhoai/scripts/install --config "$OCC_INPUT_DIRECTORY/config.dev.json"
+```
+
+When the install finishes, it prints the console URL, the administrator email,
+and the password. Model credentials are not created. Supply them when you
+create an Agent. Before the first Agent deploy, bind `oce-fixed-uid-1000` to
+that Agent's gateway ServiceAccount, as described in
+[manifests/agents/README.md](manifests/agents/README.md). The sections below
+remain the step-by-step procedure.
+
 ## Deployment order
 
-Complete the sections in order and wait for readiness between stages.
+Complete the sections in order and wait for readiness between stages. The
+`scripts/install` command above runs this order for you.
 
 ### 1. Prepare the cluster
 

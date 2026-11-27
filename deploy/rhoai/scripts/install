@@ -1,0 +1,846 @@
+#!/usr/bin/env bash
+# Install the OpenShift control plane and print its console URL and administrator password.
+# Model credentials are not created. Create those when you create an Agent.
+# Usage: install [--config FILE] [--preflight]
+set -euo pipefail
+umask 077
+
+RHOAI_DIR=$(cd "$(dirname "$0")/.." && pwd -P)
+OCE_CHECKOUT=${OCE_CHECKOUT:-$(cd "$RHOAI_DIR/../.." && pwd -P)}
+OCC_INPUT_DIRECTORY=${OCC_INPUT_DIRECTORY:-"$HOME/.local/state/openclaw-enterprise/rhoai"}
+OCC_ADMIN_EMAIL=${OCC_ADMIN_EMAIL:-occ-admin@example.test}
+CONFIG_FILE=
+CONFIG_CLUSTER_API=
+config_loaded=0
+failures=0
+SELECTED_SANDBOX_IMAGE=
+
+# Published OpenShell sandbox images that panic in the network broker on this
+# node kernel: rustix reads the auxiliary vector with PR_GET_AUXV, the call
+# returns EINVAL, and the model probe fails. A replacement image must be built
+# from the same OpenShell commit as the gateway and supervisor with rustix
+# feature use-libc-auxv. Pass that image as OCE_SANDBOX_IMAGE.
+KNOWN_BAD_SANDBOX_DIGESTS=$(
+  cat <<'EOF'
+sha256:365d321345ea142a10d442f91bebeaf6d67dac4384b6dc29b4e72ada01a9b959
+sha256:276e5d0565aa073b276bc76e8e522aca9286fc2a4626088690016f214e7f7e65
+sha256:b113f7d00431f6d59b744261a5b8a6cff94e68f45fedeb8640e5b10688f4b7c1
+sha256:6775133f21ac89df1c5616a2bdcce155d820600703676e59604f52a7da94aa24
+sha256:1eed2fce66c94608026a7a8663647fe36bf03d8039c9dc0384d9c293e8e1effa
+sha256:844891402352742611b1ec9a0dacfc09d175b746854b8df94c041d388e54bc70
+EOF
+)
+STOCK_SANDBOX_IMAGE=quay.io/opendatahub/odh-openshell-sandbox@sha256:365d321345ea142a10d442f91bebeaf6d67dac4384b6dc29b4e72ada01a9b959
+
+usage() {
+  cat <<'EOF'
+Usage: install [--config FILE] [--preflight]
+
+Installs the OpenClaw Enterprise control plane on the OpenShift cluster
+selected by the config file. --preflight checks the workstation and cluster,
+then exits without changing the cluster.
+
+--config FILE         Profile file. Defaults to deploy/rhoai/config.dev.json.
+                      The only accepted profile is "dev". Leave apiServer
+                      empty to use the current kubeconfig server. A set
+                      apiServer must match `oc whoami --show-server`.
+
+Required environment:
+  CONTROL_NODE          Ready amd64 node for the control plane
+  AGENT_NODE            A different ready amd64 node for Agent workloads
+  OCE_SANDBOX_IMAGE     Sandbox image reference registry/repository@sha256:...
+                        built with rustix use-libc-auxv. Required when the
+                        cluster has no such ImageStream.
+
+Optional environment:
+  OCE_CHECKOUT          Source checkout. Defaults to this repository.
+  OCC_INPUT_DIRECTORY   Private inputs. Defaults to
+                        ~/.local/state/openclaw-enterprise/rhoai
+  OCC_ADMIN_EMAIL       Console administrator email.
+                        Defaults to occ-admin@example.test
+  KUBECONFIG            OpenShift client configuration. When unset, the
+                        script uses $OCC_INPUT_DIRECTORY/kubeconfig if that
+                        file exists.
+
+The script prints the console URL, administrator email, and password when
+installation finishes. Supply model credentials later, when you create an Agent.
+EOF
+}
+
+pass() { printf '  pass  %s\n' "$1"; }
+fail() {
+  printf '  fail  %s\n' "$1" >&2
+  failures=$((failures + 1))
+}
+
+require_command() {
+  local name=$1
+  if command -v "$name" >/dev/null 2>&1; then
+    pass "$name is installed"
+  else
+    fail "$name is not installed"
+  fi
+}
+
+gnu_version() {
+  local tool=$1
+  "$tool" --version 2>&1 | head -n 1 | grep -q GNU
+}
+
+choose_helm() {
+  local candidate version
+  if [[ -n "${HELM:-}" ]]; then
+    candidate=$HELM
+  else
+    candidate=
+    local found
+    shopt -s nullglob
+    for found in "$HOME"/.local/share/mise/installs/helm/3.19.2/*/helm; do
+      if [[ -x "$found" ]]; then
+        candidate=$found
+        break
+      fi
+    done
+    shopt -u nullglob
+    if [[ -z "$candidate" ]]; then
+      candidate=helm
+    fi
+  fi
+  if ! command -v "$candidate" >/dev/null 2>&1 && [[ ! -x "$candidate" ]]; then
+    fail "Helm 3.19.2 is not installed. Helm 4 cannot install this chart."
+    return
+  fi
+  version=$("$candidate" version --short 2>/dev/null || true)
+  if [[ "$version" == v3.* ]]; then
+    HELM=$candidate
+    pass "Helm ${version%%+*} ($HELM)"
+  else
+    fail "Helm must be 3.x (found ${version:-unknown}). Helm 4 cannot install this chart. Install Helm 3.19.2 and set HELM to that binary."
+  fi
+}
+
+choose_gnu_tool() {
+  local variable=$1 gnu_name=$2 mac_name=$3 selected
+  if [[ -n "${!variable:-}" ]]; then
+    selected=${!variable}
+  elif command -v "$gnu_name" >/dev/null 2>&1 && gnu_version "$gnu_name"; then
+    selected=$gnu_name
+  elif command -v "$mac_name" >/dev/null 2>&1 && gnu_version "$mac_name"; then
+    selected=$mac_name
+  else
+    fail "GNU $gnu_name is required. On macOS install $mac_name."
+    return
+  fi
+  if gnu_version "$selected"; then
+    printf -v "$variable" '%s' "$selected"
+    pass "GNU $gnu_name ($selected)"
+  else
+    fail "$selected is not GNU $gnu_name"
+  fi
+}
+
+use_private_kubeconfig() {
+  if [[ -z "${KUBECONFIG:-}" && -f "$OCC_INPUT_DIRECTORY/kubeconfig" ]]; then
+    export KUBECONFIG="$OCC_INPUT_DIRECTORY/kubeconfig"
+  fi
+}
+
+load_config() {
+  local output
+  if ! command -v python3 >/dev/null 2>&1; then
+    return
+  fi
+  if [[ ! -f "$CONFIG_FILE" ]]; then
+    fail "config file not found: $CONFIG_FILE"
+    return
+  fi
+  if ! output=$(
+    python3 - "$CONFIG_FILE" 2>&1 <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+try:
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+except json.JSONDecodeError as error:
+    raise SystemExit(f"config is not valid JSON: {error}") from error
+if not isinstance(data, dict):
+    raise SystemExit("config must be a JSON object")
+extra = sorted(set(data) - {"profile", "apiServer"})
+if extra:
+    raise SystemExit("unknown config fields: " + ", ".join(extra))
+if data.get("profile") != "dev":
+    raise SystemExit('only profile "dev" is implemented. Use config.dev.json.')
+api_server = data.get("apiServer", "")
+if not isinstance(api_server, str):
+    raise SystemExit("apiServer must be a string")
+api_server = api_server.strip().rstrip("/")
+if api_server and not (api_server.startswith("https://") and " " not in api_server):
+    raise SystemExit(
+        "apiServer must be the OpenShift API URL from `oc whoami --show-server`"
+    )
+print(api_server, end="")
+PY
+  ); then
+    fail "${output:-the config file is invalid}"
+    return
+  fi
+  CONFIG_CLUSTER_API=$output
+  config_loaded=1
+  pass "config profile dev ($CONFIG_FILE)"
+}
+
+check_cluster_api() {
+  local discovered
+  if [[ "$config_loaded" != 1 ]]; then
+    return
+  fi
+  discovered=$(oc whoami --show-server 2>/dev/null || true)
+  discovered=${discovered%/}
+  if [[ -z "$discovered" ]]; then
+    fail "Could not read the OpenShift API URL from kubeconfig."
+    return
+  fi
+  if [[ -z "$CONFIG_CLUSTER_API" ]]; then
+    pass "OpenShift API $discovered (from kubeconfig)"
+  elif [[ "$CONFIG_CLUSTER_API" == "$discovered" ]]; then
+    pass "OpenShift API $discovered"
+  else
+    fail "apiServer is $CONFIG_CLUSTER_API but the current kubeconfig server is $discovered"
+  fi
+}
+
+sandbox_digest_denied() {
+  local digest=${1##*@}
+  grep -Fxq "$digest" <<<"$KNOWN_BAD_SANDBOX_DIGESTS"
+}
+
+choose_sandbox_image() {
+  local discovered=
+  if [[ -n "${OCE_SANDBOX_IMAGE:-}" ]]; then
+    SELECTED_SANDBOX_IMAGE=$OCE_SANDBOX_IMAGE
+  else
+    discovered=$(oc -n openclaw-system get imagestreamtag oce-openshell-sandbox:latest \
+      -o jsonpath='{.image.dockerImageReference}' 2>/dev/null || true)
+    if [[ -n "$discovered" ]]; then
+      SELECTED_SANDBOX_IMAGE=$discovered
+    else
+      SELECTED_SANDBOX_IMAGE=$STOCK_SANDBOX_IMAGE
+    fi
+  fi
+  if [[ ! "$SELECTED_SANDBOX_IMAGE" =~ @sha256:[a-f0-9]{64}$ ]]; then
+    fail "OCE_SANDBOX_IMAGE must be registry/repository@sha256:<64 hex digits>"
+    return
+  fi
+  if sandbox_digest_denied "$SELECTED_SANDBOX_IMAGE"; then
+    fail "Sandbox image ${SELECTED_SANDBOX_IMAGE##*@} crashes on this node kernel (rustix auxiliary-vector panic). Set OCE_SANDBOX_IMAGE to an image built from OpenShell c2775b8df05619cdd57cb354ea8cd829ec79ee40 with rustix feature use-libc-auxv."
+  else
+    pass "sandbox image ${SELECTED_SANDBOX_IMAGE##*@}"
+  fi
+}
+
+check_nodes() {
+  local report
+  if [[ -z "${CONTROL_NODE:-}" || -z "${AGENT_NODE:-}" ]]; then
+    fail "Set CONTROL_NODE and AGENT_NODE to two different ready amd64 nodes."
+    return
+  fi
+  if ! report=$(oc get nodes -o json | jq -er --arg control "$CONTROL_NODE" --arg agent "$AGENT_NODE" '
+    def ready: any(.status.conditions[]?; .type == "Ready" and .status == "True");
+    def amd: (.status.nodeInfo.architecture == "amd64" or .metadata.labels["kubernetes.io/arch"] == "amd64");
+    [.items[] | select(ready and amd) | .metadata.name] as $names |
+    if ($names | length) < 2 then
+      error("fewer than two ready amd64 nodes")
+    elif $control == $agent or (($names | index($control)) == null) or (($names | index($agent)) == null) then
+      error("CONTROL_NODE and AGENT_NODE must be two different ready amd64 nodes: " + ($names | join(", ")))
+    else
+      "control=" + $control + " agent=" + $agent
+    end'); then
+    fail "${report:-the node check failed}"
+  else
+    pass "$report"
+  fi
+}
+
+check_openshift_version() {
+  local version major rest minor
+  version=$(oc get clusterversion version -o jsonpath='{.status.desired.version}' 2>/dev/null || true)
+  if [[ ! "$version" =~ ^[0-9]+\.[0-9]+ ]]; then
+    fail "Could not read the OpenShift version."
+    return
+  fi
+  major=${version%%.*}
+  rest=${version#*.}
+  minor=${rest%%.*}
+  if ((major > 4 || (major == 4 && minor >= 22))); then
+    pass "OpenShift $version"
+  else
+    fail "OpenShift $version is older than 4.22."
+  fi
+}
+
+preflight() {
+  local domain cidr
+  failures=0
+  printf 'Preflight\n'
+  use_private_kubeconfig
+  require_command oc
+  require_command jq
+  require_command yq
+  require_command python3
+  load_config
+  require_command openssl
+  require_command curl
+  require_command git
+  choose_helm
+  choose_gnu_tool SHA256SUM sha256sum gsha256sum
+  choose_gnu_tool SED sed gsed
+  case "$OCC_INPUT_DIRECTORY/" in
+    "$OCE_CHECKOUT/"* | "$RHOAI_DIR/"*)
+      fail "OCC_INPUT_DIRECTORY must be outside the checkout."
+      ;;
+    *) pass "private inputs stay outside the checkout" ;;
+  esac
+  if oc whoami >/dev/null 2>&1; then
+    pass "OpenShift login ($(oc whoami))"
+    check_cluster_api
+  else
+    fail "oc whoami failed. Set KUBECONFIG to a cluster-admin kubeconfig."
+  fi
+  if [[ "$(oc auth can-i create namespaces 2>/dev/null || true)" == yes ]]; then
+    pass "can create Namespaces"
+  else
+    fail "This install needs permission to create Namespaces."
+  fi
+  check_nodes
+  check_openshift_version
+  if oc get storageclass gp3-csi >/dev/null 2>&1; then
+    pass "storage class gp3-csi"
+  else
+    fail "Storage class gp3-csi is missing. This profile stores PostgreSQL and Agent data there."
+  fi
+  if oc get crd networkpolicies.networking.k8s.io >/dev/null 2>&1; then
+    pass "NetworkPolicy is available"
+  else
+    fail "NetworkPolicy is not available. Namespace provisioning and Agent isolation need it."
+  fi
+  domain=$(oc get ingresses.config.openshift.io cluster -o jsonpath='{.spec.domain}' 2>/dev/null || true)
+  if [[ -n "$domain" ]]; then
+    pass "ingress domain $domain"
+  else
+    fail "The cluster has no ingress domain."
+  fi
+  cidr=$(oc get network.config.openshift.io cluster -o jsonpath='{.spec.clusterNetwork[0].cidr}' 2>/dev/null || true)
+  if [[ "$cidr" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$ ]]; then
+    pass "pod network $cidr"
+  else
+    fail "The cluster pod network CIDR is missing. Private routing uses it as gatewayTrustedProxyCidrs."
+  fi
+  choose_sandbox_image
+  if [[ "${OCE_PREFLIGHT_SKIP_IMAGES:-}" == 1 ]]; then
+    pass "image pair is checked when the install runs"
+  else
+    pass "published images are checked during install; a pin mismatch builds both images from this checkout"
+  fi
+  pass "OpenShell service routing is enabled by this install"
+  pass "private gateway routing is enabled before the install reports success"
+  if ((failures > 0)); then
+    printf 'Preflight failed with %s problem(s). Nothing was installed.\n' "$failures" >&2
+    exit 1
+  fi
+  printf 'Preflight passed.\n'
+}
+
+write_sandbox_overlay() {
+  local ref=${SELECTED_SANDBOX_IMAGE%@*} digest=${SELECTED_SANDBOX_IMAGE##*@}
+  local registry=${ref%%/*} repository=${ref#*/}
+  cat >"$OCC_INPUT_DIRECTORY/openshell-service-routing.yaml" <<EOF
+gatewayConfig:
+  openshell.gateway:
+    enable_gateway_service_routing: true
+sandboxRuntime:
+  image:
+    registry: ${registry}
+    repository: ${repository}
+    digest: ${digest}
+EOF
+  chmod 600 "$OCC_INPUT_DIRECTORY/openshell-service-routing.yaml"
+}
+
+checksum_file() {
+  local expected=$1 file=$2
+  printf '%s  %s\n' "$expected" "$file" | "$SHA256SUM" -c
+}
+
+install_cert_manager() {
+  oc apply -f "$OCE_CHECKOUT/deploy/rhoai/manifests/openshift/base/operators/cert-manager-operator.yaml"
+  oc -n cert-manager-operator wait \
+    --for=jsonpath='{.status.installedCSV}'=cert-manager-operator.v1.20.1 \
+    subscription/openshift-cert-manager-operator --timeout=5m
+  oc wait --for=condition=Established crd/certificates.cert-manager.io --timeout=5m
+}
+
+install_openshell() {
+  local commit=c2775b8df05619cdd57cb354ea8cd829ec79ee40
+  local archive="$OCC_INPUT_DIRECTORY/openshell-${commit}.tar.gz"
+  install -d -m 700 "$OCC_INPUT_DIRECTORY/openshell-charts"
+  if [[ ! -f "$OCC_INPUT_DIRECTORY/agent-sandbox-v0.5.2.yaml" ]]; then
+    curl -fL https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v0.5.2/sandbox.yaml \
+      -o "$OCC_INPUT_DIRECTORY/agent-sandbox-v0.5.2.yaml"
+  fi
+  checksum_file 230ee446d6035f631577e1c6b857f6973a8f09a0a853675d3cc34ebfe47abd6b \
+    "$OCC_INPUT_DIRECTORY/agent-sandbox-v0.5.2.yaml"
+  oc apply -f "$OCC_INPUT_DIRECTORY/agent-sandbox-v0.5.2.yaml"
+  oc -n agent-sandbox-system rollout status deployment/agent-sandbox-controller --timeout=5m
+
+  if [[ ! -f "$OCC_INPUT_DIRECTORY/openshell-charts/openshell-0.1.10.tgz" ]]; then
+    curl -fL "https://github.com/opendatahub-io/openshell/archive/${commit}.tar.gz" -o "$archive"
+    checksum_file 2dfc1521437c0b16175b35056cf385ffdce96203c2416932f0225406c4d96906 "$archive"
+    tar -xzf "$archive" -C "$OCC_INPUT_DIRECTORY" "openshell-${commit}/deploy/helm/openshell"
+    "$SED" -i 's/^version: 0.0.0/version: 0.1.10/; s/^appVersion: "0.0.0"/appVersion: "0.1.10"/' \
+      "$OCC_INPUT_DIRECTORY/openshell-${commit}/deploy/helm/openshell/Chart.yaml"
+    "$HELM" package "$OCC_INPUT_DIRECTORY/openshell-${commit}/deploy/helm/openshell" \
+      --destination "$OCC_INPUT_DIRECTORY/openshell-charts"
+  fi
+  if [[ ! -f "$OCC_INPUT_DIRECTORY/openshell-charts/openshell-workspace-0.1.6.tgz" ]]; then
+    "$HELM" pull oci://ghcr.io/nvidia/openshell/openshell-workspace \
+      --version 0.1.6 --destination "$OCC_INPUT_DIRECTORY/openshell-charts"
+  fi
+  checksum_file 10452d43dcf24ff795239dc5daa0fffd509a16ff57739019f0ec084bb7ca37c5 \
+    "$OCC_INPUT_DIRECTORY/openshell-charts/openshell-workspace-0.1.6.tgz"
+  oc create namespace openshell-system --dry-run=client -o yaml | oc apply -f -
+  oc apply -f "$OCE_CHECKOUT/deploy/rhoai/manifests/openshift/base/openshell/openshell-gateway-network-policy.yaml"
+  oc apply -f "$OCE_CHECKOUT/deploy/rhoai/manifests/openshift/base/openshell/control-plane-openshell-egress.yaml"
+  write_sandbox_overlay
+  "$HELM" upgrade --install openshell-gateway \
+    "$OCC_INPUT_DIRECTORY/openshell-charts/openshell-0.1.10.tgz" \
+    --namespace openshell-system \
+    -f "$OCE_CHECKOUT/deploy/rhoai/manifests/openshift/openshell-gateway-values.yaml" \
+    -f "$OCC_INPUT_DIRECTORY/openshell-service-routing.yaml" \
+    --wait --timeout 7m
+  oc -n openshell-system rollout status statefulset/openshell-gateway --timeout=3m
+}
+
+wait_build() {
+  local config=$1 build
+  build=$(oc -n openclaw-system get builds -l "buildconfig=$config" \
+    --sort-by=.metadata.creationTimestamp \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | tail -n 1)
+  [[ -n "$build" ]] || {
+    echo "No build was created for $config." >&2
+    exit 1
+  }
+  if ! oc -n openclaw-system wait --for=jsonpath='{.status.phase}'=Complete \
+    "build/$build" --timeout=45m; then
+    oc -n openclaw-system logs "build/$build" --tail=40 >&2 || true
+    exit 1
+  fi
+}
+
+resolve_or_build_images() {
+  local log
+  log=$(mktemp)
+  git -C "$OCE_CHECKOUT" fetch origin main
+  if "$RHOAI_DIR/scripts/resolve-images" >"$log" 2>&1; then
+    cat "$log"
+  else
+    cat "$log" >&2
+    if ! grep -q 'The runtime image carries OpenClaw' "$log"; then
+      exit 1
+    fi
+    printf 'Published images do not match this checkout. Building the controller and runtime from this checkout.\n'
+    "$RHOAI_DIR/scripts/build-images"
+    wait_build oce-controller
+    wait_build oce-runtime
+    "$RHOAI_DIR/scripts/verify-images"
+  fi
+  rm -f "$log"
+  # shellcheck disable=SC1091
+  source "$OCC_INPUT_DIRECTORY/images.env"
+  [[ "$CONTROLLER_IMAGE" =~ @sha256:[a-f0-9]{64}$ ]]
+  [[ "$RUNTIME_IMAGE" =~ @sha256:[a-f0-9]{64}$ ]]
+}
+
+install_postgres() {
+  oc apply -f "$OCE_CHECKOUT/deploy/rhoai/manifests/openshift/base/operators/postgres-operator.yaml"
+  oc -n openclaw-postgres wait \
+    --for=jsonpath='{.status.installedCSV}'=postgresoperator.v5.8.9 \
+    subscription/crunchy-postgres-operator --timeout=5m
+  oc -n openclaw-postgres wait \
+    --for=jsonpath='{.status.phase}'=Succeeded \
+    csv/postgresoperator.v5.8.9 --timeout=5m
+  oc wait --for=condition=Established \
+    crd/postgresclusters.postgres-operator.crunchydata.com --timeout=5m
+  oc apply -f "$OCE_CHECKOUT/deploy/rhoai/manifests/openshift/base/database/postgres-cluster.yaml"
+  until oc -n openclaw-postgres get pod \
+    -l postgres-operator.crunchydata.com/cluster=oce-postgres,postgres-operator.crunchydata.com/role=master \
+    -o name | grep -q .; do
+    sleep 3
+  done
+  oc -n openclaw-postgres wait --for=condition=Ready pod \
+    -l postgres-operator.crunchydata.com/cluster=oce-postgres,postgres-operator.crunchydata.com/role=master \
+    --timeout=8m
+}
+
+bootstrap_database() {
+  local pod exists
+  pod=$(oc -n openclaw-postgres get pods \
+    -l postgres-operator.crunchydata.com/cluster=oce-postgres,postgres-operator.crunchydata.com/role=master \
+    -o jsonpath='{.items[0].metadata.name}')
+  exists=$(oc -n openclaw-postgres exec "$pod" -c database -- \
+    psql -U postgres -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='openclaw_enterprise'")
+  if [[ "$exists" == 1 ]]; then
+    printf 'PostgreSQL database openclaw_enterprise already exists.\n'
+    return
+  fi
+  if [[ ! -f "$OCC_INPUT_DIRECTORY/occ-migrator-password" ]]; then
+    openssl rand -hex 24 >"$OCC_INPUT_DIRECTORY/occ-migrator-password"
+    openssl rand -hex 24 >"$OCC_INPUT_DIRECTORY/occ-application-password"
+    openssl rand -hex 32 >"$OCC_INPUT_DIRECTORY/occ-auth-secret"
+  fi
+  (
+    printf "\\set migrator_password '%s'\n" "$(cat "$OCC_INPUT_DIRECTORY/occ-migrator-password")"
+    printf "\\set application_password '%s'\n" "$(cat "$OCC_INPUT_DIRECTORY/occ-application-password")"
+    cat "$OCE_CHECKOUT/deploy/rhoai/manifests/openshift/postgres-bootstrap.sql"
+  ) | oc -n openclaw-postgres exec -i "$pod" -c database -- \
+    psql -U postgres -d postgres -X -v ON_ERROR_STOP=1 -f -
+}
+
+write_database_urls() {
+  oc -n openclaw-postgres get secret oce-postgres-cluster-cert \
+    -o jsonpath='{.data.ca\.crt}' | base64 --decode >"$OCC_INPUT_DIRECTORY/occ-database-ca.pem"
+  python3 - "$OCC_INPUT_DIRECTORY" <<'PY'
+from pathlib import Path
+from urllib.parse import quote
+import sys
+
+root = Path(sys.argv[1])
+for role, password_file, output_file in (
+    ("occ_migrator", "occ-migrator-password", "occ-migration-url"),
+    ("occ_app", "occ-application-password", "occ-application-url"),
+):
+    password = quote((root / password_file).read_text().strip(), safe="")
+    authority = role + ":" + password + "@oce-postgres-primary.openclaw-postgres.svc:5432"
+    url = "postgresql://" + authority + "/openclaw_enterprise?sslmode=verify-full&sslrootcert=/etc/openclaw/database-ca/ca.pem"
+    (root / output_file).write_text(url)
+PY
+}
+
+write_admin_credentials() {
+  if [[ -f "$OCC_INPUT_DIRECTORY/initial-admin-password" &&
+    -f "$OCC_INPUT_DIRECTORY/initial-admin-service-key" &&
+    -f "$OCC_INPUT_DIRECTORY/initial-admin-service-key.json" ]]; then
+    return
+  fi
+  if [[ -f "$OCC_INPUT_DIRECTORY/initial-admin-password" ||
+    -f "$OCC_INPUT_DIRECTORY/initial-admin-service-key" ||
+    -f "$OCC_INPUT_DIRECTORY/initial-admin-service-key.json" ]]; then
+    echo "The administrator credential files are incomplete. Restore the private directory before rerunning." >&2
+    exit 1
+  fi
+  python3 - "$OCC_INPUT_DIRECTORY" <<'PY'
+import json
+import secrets
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+key = "occ_" + secrets.token_urlsafe(32)
+for name, value in (
+    ("initial-admin-password", secrets.token_hex(24)),
+    ("initial-admin-service-key", key),
+    ("initial-admin-service-key.json", json.dumps({"data": {"key": key}})),
+):
+    with (root / name).open("x") as output:
+        output.write(value)
+PY
+}
+
+apply_secret() {
+  local namespace=$1 name=$2
+  shift 2
+  oc -n "$namespace" create secret generic "$name" "$@" --dry-run=client -o yaml | oc apply -f -
+}
+
+prepare_occ_inputs() {
+  export OCC_CONSOLE_HOST="occ.$(oc get ingresses.config.openshift.io cluster -o jsonpath='{.spec.domain}')"
+  export CONTROLLER_IMAGE RUNTIME_IMAGE OCC_ADMIN_EMAIL OCE_CHECKOUT OCC_INPUT_DIRECTORY
+  if [[ -f "$OCC_INPUT_DIRECTORY/values.yaml" && -f "$OCC_INPUT_DIRECTORY/installation.yaml" ]]; then
+    "$RHOAI_DIR/scripts/prepare-inputs" refresh
+  else
+    "$RHOAI_DIR/scripts/prepare-inputs" bootstrap
+  fi
+  yq -i '.images.controller = strenv(CONTROLLER_IMAGE)' "$OCC_INPUT_DIRECTORY/values.yaml"
+  yq -i '.drivers.compute.configuration.images.gateway = strenv(RUNTIME_IMAGE) |
+    .drivers.compute.configuration.images.agent = strenv(RUNTIME_IMAGE)' \
+    "$OCC_INPUT_DIRECTORY/installation.yaml"
+  oc apply -f "$OCC_INPUT_DIRECTORY/control-plane-postgres-egress.yaml"
+  oc apply -f "$OCC_INPUT_DIRECTORY/control-plane-kube-api-egress.yaml"
+  export OPEN_SHELL_CHART="$OCC_INPUT_DIRECTORY/openshell-charts/openshell-workspace-0.1.6.tgz"
+  "$HELM" template openshell-workspace "$OPEN_SHELL_CHART" \
+    --namespace openclaw-workspace-template \
+    -f "$OCE_CHECKOUT/deploy/rhoai/manifests/openshift/openshell-workspace-values.yaml" \
+    >"$OCC_INPUT_DIRECTORY/openshell-workspace-rendered.yaml"
+  yq eval-all -o=json -I=0 '[.] | del(.[].metadata.namespace)' \
+    "$OCC_INPUT_DIRECTORY/openshell-workspace-rendered.yaml" \
+    >"$OCC_INPUT_DIRECTORY/openshell-workspace-resources.json"
+  export OPEN_SHELL_FRAGMENT="$OCE_CHECKOUT/deploy/rhoai/manifests/openshift/openshell-installation-fragment.yaml"
+  export OPEN_SHELL_WORKSPACE_RESOURCES="$OCC_INPUT_DIRECTORY/openshell-workspace-resources.json"
+  yq -i '. *= load(strenv(OPEN_SHELL_FRAGMENT))' "$OCC_INPUT_DIRECTORY/installation.yaml"
+  export OPENSHELL_SERVICE_IP
+  OPENSHELL_SERVICE_IP=$(oc -n openshell-system get service openshell-gateway -o jsonpath='{.spec.clusterIP}')
+  yq -i '.drivers.compute.configuration.network.providerHarness.address = strenv(OPENSHELL_SERVICE_IP) |
+    .drivers.sandbox.configuration.gateway.operatorWorkspaceResources = load(strenv(OPEN_SHELL_WORKSPACE_RESOURCES))' \
+    "$OCC_INPUT_DIRECTORY/installation.yaml"
+  yq -e '.drivers.sandbox.configuration.gateway.operatorWorkspaceResources | length == 4' \
+    "$OCC_INPUT_DIRECTORY/installation.yaml" >/dev/null
+  "$RHOAI_DIR/scripts/validate-installation" "$OCC_INPUT_DIRECTORY/installation.yaml"
+  oc apply -f "$OCE_CHECKOUT/deploy/rhoai/manifests/openshift/base/openshell/openshell-runtimeclass.yaml"
+  oc apply -f "$OCE_CHECKOUT/deploy/rhoai/manifests/openshift/base/openshell/openshell-workspace-writer-clusterrole.yaml"
+}
+
+install_occ() {
+  local rendered="$OCC_INPUT_DIRECTORY/oce-rendered.yaml" dry_run
+  write_admin_credentials
+  apply_secret openclaw-system occ-bootstrap-credentials \
+    --from-file=admin-password="$OCC_INPUT_DIRECTORY/initial-admin-password" \
+    --from-file=admin-service-key="$OCC_INPUT_DIRECTORY/initial-admin-service-key"
+  apply_secret openclaw-system occ-installation-startup \
+    --from-file=installation.yaml="$OCC_INPUT_DIRECTORY/installation.yaml"
+  apply_secret openclaw-system occ-database \
+    --from-file=application-url="$OCC_INPUT_DIRECTORY/occ-application-url" \
+    --from-file=migration-url="$OCC_INPUT_DIRECTORY/occ-migration-url"
+  apply_secret openclaw-system occ-database-ca \
+    --from-file=ca.pem="$OCC_INPUT_DIRECTORY/occ-database-ca.pem"
+  apply_secret openclaw-system occ-auth \
+    --from-file=secret="$OCC_INPUT_DIRECTORY/occ-auth-secret"
+  yq -i '.worker.maxAttempts = 30 | .worker.leaseDurationMs = 30000' \
+    "$OCC_INPUT_DIRECTORY/values.yaml"
+  "$HELM" template oce "$OCE_CHECKOUT/deploy/helm/openclaw-enterprise" \
+    --namespace openclaw-system -f "$OCC_INPUT_DIRECTORY/values.yaml" >"$rendered"
+  dry_run=$(mktemp)
+  if ! oc apply --dry-run=server -f "$rendered" >"$dry_run" 2>&1; then
+    if grep -q oce-installation-secrets "$dry_run"; then
+      printf 'Server dry-run cannot persist the installation Secrets namespace. Continuing with Helm.\n'
+    else
+      cat "$dry_run" >&2
+      exit 1
+    fi
+  fi
+  rm -f "$dry_run"
+  "$HELM" upgrade --install oce "$OCE_CHECKOUT/deploy/helm/openclaw-enterprise" \
+    --namespace openclaw-system -f "$OCC_INPUT_DIRECTORY/values.yaml" \
+    --wait --timeout 7m
+  if [[ ! -f "$OCC_INPUT_DIRECTORY/console-route.yaml" ]]; then
+    install -m 600 "$OCE_CHECKOUT/deploy/rhoai/manifests/openshift/base/control-plane/console-route.yaml" \
+      "$OCC_INPUT_DIRECTORY/console-route.yaml"
+  fi
+  yq -i '.spec.host = strenv(OCC_CONSOLE_HOST) |
+    .spec.tls.termination = "edge" |
+    .spec.tls.insecureEdgeTerminationPolicy = "Redirect"' \
+    "$OCC_INPUT_DIRECTORY/console-route.yaml"
+  oc apply -f "$OCC_INPUT_DIRECTORY/console-route.yaml"
+  curl --fail --silent --show-error "https://$OCC_CONSOLE_HOST/healthz" >/dev/null
+  curl --fail --silent --show-error "https://$OCC_CONSOLE_HOST/console/login" >/dev/null
+}
+
+install_envoy() {
+  local charts="$OCC_INPUT_DIRECTORY/envoy-charts"
+  install -d -m 700 "$charts"
+  if [[ ! -f "$charts/gateway-crds-helm-v1.7.5.tgz" ]]; then
+    "$HELM" pull oci://docker.io/envoyproxy/gateway-crds-helm --version v1.7.5 \
+      --destination "$charts" >"$charts/gateway-crds.pull" 2>&1
+    [[ "$("$SED" -n 's/^Digest: //p' "$charts/gateway-crds.pull")" == \
+      sha256:f952368c9543948a9637178ddf37d0f90fda2560e4e0f54b3489b700a7b817fd ]]
+  fi
+  if [[ ! -f "$charts/gateway-helm-v1.7.5.tgz" ]]; then
+    "$HELM" pull oci://docker.io/envoyproxy/gateway-helm --version v1.7.5 \
+      --destination "$charts" >"$charts/gateway.pull" 2>&1
+    [[ "$("$SED" -n 's/^Digest: //p' "$charts/gateway.pull")" == \
+      sha256:94a3efa254e19731a0e8093f563221c98f34d102b8fcfaf5cc37dd2f3e52739d ]]
+  fi
+  oc create namespace envoy-gateway-system --dry-run=client -o yaml | oc apply -f -
+  oc apply -f "$OCE_CHECKOUT/deploy/rhoai/manifests/openshift/base/routing/envoy-controller-scc-rbac.yaml"
+  "$HELM" template eg-crds "$charts/gateway-crds-helm-v1.7.5.tgz" \
+    --set crds.gatewayAPI.enabled=false \
+    --set crds.envoyGateway.enabled=true \
+    >"$OCC_INPUT_DIRECTORY/envoy-gateway-crds.yaml"
+  oc apply --server-side -f "$OCC_INPUT_DIRECTORY/envoy-gateway-crds.yaml"
+  "$HELM" upgrade --install eg "$charts/gateway-helm-v1.7.5.tgz" \
+    -n envoy-gateway-system --skip-crds --wait --timeout 7m
+  oc apply -f "$OCE_CHECKOUT/deploy/rhoai/manifests/openshift/base/routing/envoy-gateway-class.yaml"
+}
+
+enable_gateway_routing() {
+  local dns_domain envoy_service deploy sa pod_cidr
+  if [[ ! -f "$OCC_INPUT_DIRECTORY/gateway-api-key" ]]; then
+    python3 -c 'import secrets; print(secrets.token_hex(32), end="")' \
+      >"$OCC_INPUT_DIRECTORY/gateway-api-key"
+  fi
+  apply_secret openclaw-system occ-private-gateway-key \
+    --from-file=occ="$OCC_INPUT_DIRECTORY/gateway-api-key"
+  dns_domain=$(oc -n openclaw-system exec deployment/openclaw-enterprise-api -- cat /etc/resolv.conf |
+    awk '/^search / { for (i = 2; i <= NF; i++) if ($i ~ /^svc[.]/) { sub(/^svc[.]/, "", $i); print $i; exit } }')
+  envoy_service="occ-gateway-$(printf '%s' 'openclaw-system/oce-agent-gateways' | "$SHA256SUM" | cut -c1-12)"
+  export PRIVATE_GATEWAY_HOST="$envoy_service.envoy-gateway-system.svc.$dns_domain"
+  yq -i '.gatewayRouting.enabled = true |
+    .gatewayRouting.gatewayClassName = "eg" |
+    .gatewayRouting.apiKeySecretName = "occ-private-gateway-key" |
+    .gatewayRouting.hostname = strenv(PRIVATE_GATEWAY_HOST)' \
+    "$OCC_INPUT_DIRECTORY/values.yaml"
+  "$HELM" upgrade --install oce "$OCE_CHECKOUT/deploy/helm/openclaw-enterprise" \
+    --namespace openclaw-system -f "$OCC_INPUT_DIRECTORY/values.yaml" \
+    --wait --timeout 7m
+  deploy=$(oc -n envoy-gateway-system get deployments \
+    -l gateway.envoyproxy.io/owning-gateway-namespace=openclaw-system,gateway.envoyproxy.io/owning-gateway-name=oce-agent-gateways \
+    -o jsonpath='{.items[0].metadata.name}')
+  sa=$(oc -n envoy-gateway-system get deployment "$deploy" \
+    -o jsonpath='{.spec.template.spec.serviceAccountName}')
+  oc -n envoy-gateway-system create rolebinding eg-private-dataplane-nonroot \
+    --role=eg-nonroot-v2 --serviceaccount="envoy-gateway-system:$sa" \
+    --dry-run=client -o yaml | oc apply -f -
+  oc -n envoy-gateway-system rollout status "deployment/$deploy" --timeout=3m
+  pod_cidr=$(oc get network.config.openshift.io cluster -o jsonpath='{.spec.clusterNetwork[0].cidr}')
+  export POD_NETWORK_CIDR=$pod_cidr
+  yq -i '.drivers.compute.configuration.gatewayRouting = {
+      "gatewayName":"oce-agent-gateways","gatewayNamespace":"openclaw-system",
+      "envoyNamespace":"envoy-gateway-system","hostname":strenv(PRIVATE_GATEWAY_HOST)} |
+    del(.drivers.compute.configuration.network.gatewayClients) |
+    .drivers.compute.configuration.network.gatewayTrustedProxyCidrs = [strenv(POD_NETWORK_CIDR)]' \
+    "$OCC_INPUT_DIRECTORY/installation.yaml"
+  "$RHOAI_DIR/scripts/validate-installation" "$OCC_INPUT_DIRECTORY/installation.yaml"
+  oc -n openclaw-system create secret generic occ-installation-startup \
+    --from-file=installation.yaml="$OCC_INPUT_DIRECTORY/installation.yaml" \
+    --dry-run=client -o json | jq '{data:.data}' |
+    oc -n openclaw-system patch secret occ-installation-startup --type=merge --patch-file=/dev/stdin
+  oc -n openclaw-system rollout restart \
+    deployment/openclaw-enterprise-api deployment/openclaw-enterprise-worker
+  oc -n openclaw-system rollout status deployment/openclaw-enterprise-api --timeout=4m
+  oc -n openclaw-system rollout status deployment/openclaw-enterprise-worker --timeout=4m
+  curl --fail --silent --show-error "https://$OCC_CONSOLE_HOST/healthz" >/dev/null
+}
+
+wait_for_ready_namespace() {
+  local attempt summary id
+  export OCC_URL="https://$OCC_CONSOLE_HOST" \
+    OCC_SERVICE_KEY_FILE="$OCC_INPUT_DIRECTORY/initial-admin-service-key.json"
+  "$RHOAI_DIR/scripts/build-occ"
+  for attempt in $(seq 1 90); do
+    if ! summary=$("$OCE_CHECKOUT/deploy/rhoai/bin/occ" namespace list -o json 2>/dev/null | jq -c '
+      def rows:
+        if type == "array" then .
+        elif (.items | type) == "array" then .items
+        elif (.data | type) == "array" then .data
+        else [] end;
+      rows | {
+        ready: [.[] | select(.status == "ready") | .id],
+        provisioning: [.[] | select(.status == "provisioning") | .id],
+        failed: [.[] | select(.status == "failed") | .name]
+      }'); then
+      summary='{"ready":[],"provisioning":[],"failed":[]}'
+    fi
+    if [[ "$(jq -r '.ready | length' <<<"$summary")" == 1 ]]; then
+      id=$(jq -r '.ready[0]' <<<"$summary")
+      OCC_NAMESPACE=$id "$RHOAI_DIR/scripts/grant-tenant-access"
+      printf 'Namespace %s is ready.\n' "$id"
+      return
+    fi
+    if [[ "$(jq -r '.provisioning | length' <<<"$summary")" == 1 ]]; then
+      id=$(jq -r '.provisioning[0]' <<<"$summary")
+      OCC_NAMESPACE=$id "$RHOAI_DIR/scripts/grant-tenant-access" || true
+    elif [[ "$attempt" -gt 6 && "$(jq -r '.failed | length' <<<"$summary")" -gt 0 ]]; then
+      echo "Namespace provisioning failed. These names stay reserved: $(jq -r '.failed | join(", ")' <<<"$summary")" >&2
+      exit 1
+    fi
+    if [[ "$attempt" == 90 ]]; then
+      echo "No Namespace became ready. Failed names stay reserved: $(jq -r '.failed | join(", ")' <<<"$summary")" >&2
+      exit 1
+    fi
+    sleep 10
+  done
+}
+
+print_access() {
+  printf '\nOpenClaw Control Plane is ready.\n\n'
+  printf 'Console: https://%s/console/login\n' "$OCC_CONSOLE_HOST"
+  printf 'Email: %s\n' "$OCC_ADMIN_EMAIL"
+  printf 'Password: %s\n' "$(cat "$OCC_INPUT_DIRECTORY/initial-admin-password")"
+  printf '\nThe password is stored in %s/initial-admin-password.\n' "$OCC_INPUT_DIRECTORY"
+  printf 'Model credentials are not created here. Supply them when you create an Agent.\n'
+  printf 'Before the first Agent deploy, bind oce-fixed-uid-1000 to that Agent gateway ServiceAccount. The agents guide has the command.\n'
+}
+
+use_gnu_tools_on_path() {
+  local tool_dir
+  tool_dir=$(mktemp -d)
+  if [[ "$SHA256SUM" != sha256sum ]]; then
+    ln -s "$(command -v "$SHA256SUM")" "$tool_dir/sha256sum"
+  fi
+  if [[ "$SED" != sed ]]; then
+    ln -s "$(command -v "$SED")" "$tool_dir/sed"
+  fi
+  if [[ "$HELM" != helm ]]; then
+    ln -s "$HELM" "$tool_dir/helm"
+  fi
+  export PATH="$tool_dir:$PATH"
+}
+
+install_all() {
+  install -d -m 700 "$OCC_INPUT_DIRECTORY"
+  use_private_kubeconfig
+  export OCE_CHECKOUT OCC_INPUT_DIRECTORY
+  use_gnu_tools_on_path
+  oc label node "$CONTROL_NODE" oce-role=control --overwrite
+  oc label node "$AGENT_NODE" oce-role=agent --overwrite
+  install_cert_manager
+  oc apply -k "$OCE_CHECKOUT/deploy/rhoai/manifests/openshift/overlays/test/admission"
+  install_openshell
+  resolve_or_build_images
+  install_postgres
+  bootstrap_database
+  write_database_urls
+  prepare_occ_inputs
+  install_occ
+  install_envoy
+  enable_gateway_routing
+  wait_for_ready_namespace
+  print_access
+}
+
+parse_args() {
+  local preflight_only=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      --preflight)
+        preflight_only=1
+        shift
+        ;;
+      --config)
+        if [[ $# -lt 2 || -z "${2:-}" ]]; then
+          printf 'install: --config needs a file path.\n' >&2
+          exit 2
+        fi
+        CONFIG_FILE=$2
+        shift 2
+        ;;
+      *)
+        usage >&2
+        exit 2
+        ;;
+    esac
+  done
+  if [[ -z "$CONFIG_FILE" ]]; then
+    CONFIG_FILE=$RHOAI_DIR/config.dev.json
+  fi
+  preflight
+  if [[ "$preflight_only" != 1 ]]; then
+    install_all
+  fi
+}
+
+parse_args "$@"
